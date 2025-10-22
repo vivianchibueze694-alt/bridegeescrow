@@ -139,6 +139,36 @@
   uint
 )
 
+;; NEW: Escrow templates for reusable configurations
+(define-map escrow-templates
+  uint
+  {
+    name: (string-ascii 64),
+    creator: principal,
+    default-timeout: uint,
+    default-milestones: uint,
+    active: bool
+  }
+)
+
+(define-data-var next-template-id uint u1)
+
+;; NEW: Partial release tracking
+(define-map partial-releases
+  { escrow-id: uint, release-index: uint }
+  {
+    amount: uint,
+    released-at: uint,
+    released-to: principal
+  }
+)
+
+;; NEW: Fee calculation cache for optimization
+(define-map fee-cache
+  uint
+  { treasury-fee: uint, arbitrator-fee: uint, total-fee: uint }
+)
+
 
 ;; Security helper functions
 
@@ -620,6 +650,139 @@
   )
 )
 
+;; NEW: Create escrow template (any user can create)
+(define-public (create-escrow-template 
+  (name (string-ascii 64))
+  (default-timeout uint)
+  (default-milestones uint))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-blacklist tx-sender))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (and (> default-milestones u0) (<= default-milestones MAX_MILESTONES)) ERR_INVALID_MILESTONE)
+    (asserts! (> default-timeout u0) ERR_INVALID_INPUT)
+    
+    (let ((template-id (var-get next-template-id)))
+      (map-set escrow-templates template-id {
+        name: name,
+        creator: tx-sender,
+        default-timeout: default-timeout,
+        default-milestones: default-milestones,
+        active: true
+      })
+      
+      (var-set next-template-id (unwrap! (safe-add template-id u1) ERR_OVERFLOW))
+      
+      (print {
+        event: "template-created",
+        template-id: template-id,
+        name: name,
+        creator: tx-sender
+      })
+      
+      (release-reentrancy)
+      (ok template-id)
+    )
+  )
+)
+
+;; NEW: Create escrow from template
+(define-public (create-escrow-from-template
+  (template-id uint)
+  (seller principal)
+  (arbitrator principal)
+  (amount uint))
+  (let 
+    (
+      (template (unwrap! (map-get? escrow-templates template-id) ERR_ESCROW_NOT_FOUND))
+    )
+    (asserts! (get active template) ERR_INVALID_STATE)
+    (create-escrow seller arbitrator amount (get default-milestones template))
+  )
+)
+
+;; NEW: Batch create escrows (up to 5 at once)
+(define-public (batch-create-escrows
+  (sellers (list 5 principal))
+  (arbitrators (list 5 principal))
+  (amounts (list 5 uint))
+  (milestones (list 5 uint)))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (len sellers) (len arbitrators)) ERR_INVALID_INPUT)
+    (asserts! (is-eq (len sellers) (len amounts)) ERR_INVALID_INPUT)
+    (asserts! (is-eq (len sellers) (len milestones)) ERR_INVALID_INPUT)
+    
+    (let ((results (map batch-create-helper sellers arbitrators amounts milestones)))
+      (release-reentrancy)
+      (ok results)
+    )
+  )
+)
+
+;; NEW: Partial release based on milestone completion
+(define-public (partial-release-escrow (escrow-id uint) (milestone-index uint))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-blacklist tx-sender))
+    
+    (let 
+      (
+        (escrow (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+        (seller (get seller escrow))
+        (amount (get amount escrow))
+        (total-milestones (get total-milestones escrow))
+        (milestones-completed (get milestones-completed escrow))
+        (partial-amount (/ amount total-milestones))
+        (cached-fees (get-or-calculate-fees escrow-id amount))
+        (treasury-fee-per-milestone (/ (get treasury-fee cached-fees) total-milestones))
+        (arbitrator-fee-per-milestone (/ (get arbitrator-fee cached-fees) total-milestones))
+      )
+      (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+      (asserts! (is-eq tx-sender (get buyer escrow)) ERR_NOT_AUTHORIZED)
+      (asserts! (is-eq (get state escrow) STATE_FUNDED) ERR_INVALID_STATE)
+      (asserts! (< milestone-index milestones-completed) ERR_INVALID_MILESTONE)
+      (asserts! (is-none (map-get? partial-releases { escrow-id: escrow-id, release-index: milestone-index })) ERR_INVALID_STATE)
+      
+      ;; Transfer partial amount to seller
+      (try! (as-contract (ft-transfer? sbtc partial-amount tx-sender seller)))
+      (try! (as-contract (ft-transfer? sbtc treasury-fee-per-milestone tx-sender (var-get treasury-address))))
+      (try! (as-contract (ft-transfer? sbtc arbitrator-fee-per-milestone tx-sender (var-get treasury-address))))
+      
+      ;; Record partial release
+      (map-set partial-releases 
+        { escrow-id: escrow-id, release-index: milestone-index }
+        {
+          amount: partial-amount,
+          released-at: stacks-block-height,
+          released-to: seller
+        }
+      )
+      
+      (print {
+        event: "partial-release",
+        escrow-id: escrow-id,
+        milestone-index: milestone-index,
+        amount: partial-amount
+      })
+      
+      (release-reentrancy)
+      (ok true)
+    )
+  )
+)
+
+;; NEW: Batch query escrows (up to 10 at once)
+(define-public (batch-get-escrows (escrow-ids (list 10 uint)))
+  (ok (map get-escrow-safe escrow-ids))
+)
+
 ;; Emergency pause (owner only)
 (define-public (set-emergency-pause (paused bool))
   (begin
@@ -844,6 +1007,34 @@
   (ok (default-to { last-action: u0, action-count: u0 } (map-get? rate-limit user)))
 )
 
+;; NEW: Get escrow template
+(define-read-only (get-escrow-template (template-id uint))
+  (map-get? escrow-templates template-id)
+)
+
+;; NEW: Get all active templates (returns template IDs up to limit)
+(define-read-only (get-active-template-count)
+  (ok (- (var-get next-template-id) u1))
+)
+
+;; NEW: Get partial release info
+(define-read-only (get-partial-release (escrow-id uint) (release-index uint))
+  (map-get? partial-releases { escrow-id: escrow-id, release-index: release-index })
+)
+
+;; NEW: Get total partial releases for escrow
+(define-read-only (get-total-partial-releases (escrow-id uint))
+  (match (map-get? escrows escrow-id)
+    escrow (ok (get milestones-completed escrow))
+    ERR_ESCROW_NOT_FOUND
+  )
+)
+
+;; NEW: Calculate fees with caching (OPTIMIZED)
+(define-read-only (get-cached-fees (escrow-id uint))
+  (map-get? fee-cache escrow-id)
+)
+
 
 ;; private functions
 
@@ -899,4 +1090,62 @@
       (map-set user-escrow-count user (+ current-count increment))
     )
   )
+)
+
+;; NEW: Helper for batch create escrows
+(define-private (batch-create-helper 
+  (seller principal)
+  (arbitrator principal)
+  (amount uint)
+  (milestone uint))
+  (match (create-escrow seller arbitrator amount milestone)
+    success success
+    error u0
+  )
+)
+
+;; NEW: Safe escrow getter for batch operations
+(define-private (get-escrow-safe (escrow-id uint))
+  (default-to
+    {
+      buyer: CONTRACT_OWNER,
+      seller: CONTRACT_OWNER,
+      arbitrator: CONTRACT_OWNER,
+      amount: u0,
+      fee: u0,
+      state: STATE_PENDING,
+      created-at: u0,
+      funded-at: none,
+      delivered-at: none,
+      disputed-at: none,
+      timeout-at: u0,
+      dispute-reason: none,
+      milestones-completed: u0,
+      total-milestones: u0
+    }
+    (map-get? escrows escrow-id)
+  )
+)
+
+;; NEW: OPTIMIZED fee calculation with caching
+(define-private (get-or-calculate-fees (escrow-id uint) (amount uint))
+  (match (map-get? fee-cache escrow-id)
+    cached-fees cached-fees
+    (let 
+      (
+        (treasury-fee (/ (* amount TREASURY_FEE_BPS) u10000))
+        (arbitrator-fee (/ (* amount ARBITRATOR_FEE_BPS) u10000))
+        (total-fee (+ treasury-fee arbitrator-fee))
+        (fees { treasury-fee: treasury-fee, arbitrator-fee: arbitrator-fee, total-fee: total-fee })
+      )
+      ;; Cache the calculated fees
+      (map-set fee-cache escrow-id fees)
+      fees
+    )
+  )
+)
+
+;; NEW: OPTIMIZED calculate-total-fee using cache
+(define-private (calculate-total-fee-optimized (escrow-id uint) (amount uint))
+  (get total-fee (get-or-calculate-fees escrow-id amount))
 )
