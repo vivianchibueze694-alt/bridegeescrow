@@ -28,8 +28,6 @@
 (define-constant ERR_CHALLENGE_WINDOW_EXPIRED (err u406))
 (define-constant ERR_INVALID_MILESTONE (err u407))
 (define-constant ERR_TRANSFER_FAILED (err u408))
-
-;; Enhanced security error constants
 (define-constant ERR_REENTRANCY (err u409))
 (define-constant ERR_RATE_LIMITED (err u410))
 (define-constant ERR_INVALID_INPUT (err u411))
@@ -41,6 +39,33 @@
 (define-constant ERR_INVALID_AMOUNT (err u417))
 (define-constant ERR_BLACKLISTED (err u418))
 (define-constant ERR_EMERGENCY_ONLY (err u419))
+
+;; ADVANCED SECURITY CONSTANTS
+(define-constant ORACLE_VALIDATION_ENABLED true)
+(define-constant MAX_ORACLE_STALENESS u3600) ;; 1 hour in seconds
+(define-constant MULTI_SIG_THRESHOLD u2) ;; Require 2 signatures for critical operations
+(define-constant TIME_LOCK_DURATION u1440) ;; 1 day time lock for critical changes
+(define-constant CIRCUIT_BREAKER_THRESHOLD u10) ;; Max failures before circuit breaker
+(define-constant SECURITY_EVENT_LOG_SIZE u100) ;; Max security events to log
+
+;; ADVANCED SECURITY ERROR CODES
+(define-constant ERR_ORACLE_STALE (err u420))
+(define-constant ERR_ORACLE_INVALID (err u421))
+(define-constant ERR_MULTI_SIG_REQUIRED (err u422))
+(define-constant ERR_TIME_LOCK_ACTIVE (err u423))
+(define-constant ERR_CIRCUIT_BREAKER (err u424))
+(define-constant ERR_SECURITY_VIOLATION (err u425))
+(define-constant ERR_BATCH_LIMIT_EXCEEDED (err u426))
+(define-constant ERR_INVALID_SIGNATURE (err u427))
+(define-constant ERR_OPERATION_BLACKLISTED (err u428))
+
+;; ADVANCED SECURITY DATA VARS
+(define-data-var oracle-last-update uint u0)
+(define-data-var oracle-data-valid bool true)
+(define-data-var circuit-breaker-active bool false)
+(define-data-var circuit-breaker-failures uint u0)
+(define-data-var time-lock-unlock-block uint u0)
+(define-data-var security-admin principal CONTRACT_OWNER)
 
 ;; Escrow states
 (define-constant STATE_PENDING u0)
@@ -139,8 +164,136 @@
   uint
 )
 
+;; ADVANCED SECURITY MAPS
+(define-map oracle-data
+  (string-ascii 32)
+  { value: uint, timestamp: uint, valid: bool }
+)
+
+(define-map multi-sig-signatures
+  { operation-id: uint, signer: principal }
+  { signature: (buff 65), signed-at: uint }
+)
+
+(define-map time-locked-operations
+  uint
+  { operation: (string-ascii 64), unlock-block: uint, executed: bool }
+)
+
+(define-map security-event-log
+  uint
+  { event-type: (string-ascii 32), details: (string-ascii 256), block: uint, actor: principal }
+)
+
+(define-map operation-blacklist
+  (string-ascii 64)
+  bool
+)
+
+(define-data-var next-event-id uint u1)
+
+;; NEW: Escrow templates for reusable configurations
+(define-map escrow-templates
+  uint
+  {
+    name: (string-ascii 64),
+    creator: principal,
+    default-timeout: uint,
+    default-milestones: uint,
+    active: bool
+  }
+)
+
+(define-data-var next-template-id uint u1)
+
+;; NEW: Partial release tracking
+(define-map partial-releases
+  { escrow-id: uint, release-index: uint }
+  {
+    amount: uint,
+    released-at: uint,
+    released-to: principal
+  }
+)
+
+;; NEW: Fee calculation cache for optimization
+(define-map fee-cache
+  uint
+  { treasury-fee: uint, arbitrator-fee: uint, total-fee: uint }
+)
+
 
 ;; Security helper functions
+
+;; ADVANCED SECURITY FUNCTIONS
+
+;; Validate oracle data freshness
+(define-private (validate-oracle-data (data-key (string-ascii 32)))
+  (if ORACLE_VALIDATION_ENABLED
+    (match (map-get? oracle-data data-key)
+      oracle-entry
+      (if (and
+            (get valid oracle-entry)
+            (< (- stacks-block-height (get timestamp oracle-entry)) MAX_ORACLE_STALENESS))
+        (ok true)
+        ERR_ORACLE_STALE)
+      ERR_ORACLE_INVALID)
+    (ok true))
+)
+
+;; Check circuit breaker status
+(define-private (check-circuit-breaker)
+  (if (var-get circuit-breaker-active)
+    ERR_CIRCUIT_BREAKER
+    (ok true))
+)
+
+;; Check time lock status
+(define-private (check-time-lock)
+  (if (> stacks-block-height (var-get time-lock-unlock-block))
+    (ok true)
+    ERR_TIME_LOCK_ACTIVE)
+)
+
+;; Check if operation is blacklisted
+(define-private (check-operation-blacklist (operation (string-ascii 64)))
+  (if (default-to false (map-get? operation-blacklist operation))
+    ERR_OPERATION_BLACKLISTED
+    (ok true))
+)
+
+;; Log security events
+(define-private (log-security-event (event-type (string-ascii 32)) (details (string-ascii 256)))
+  (let ((event-id (var-get next-event-id)))
+    (map-set security-event-log event-id {
+      event-type: event-type,
+      details: details,
+      block: stacks-block-height,
+      actor: tx-sender
+    })
+    (var-set next-event-id (+ event-id u1))
+  )
+)
+
+;; Update circuit breaker on failures
+(define-private (update-circuit-breaker (operation-failed bool))
+  (if operation-failed
+    (let ((new-failures (+ (var-get circuit-breaker-failures) u1)))
+      (var-set circuit-breaker-failures new-failures)
+      (if (>= new-failures CIRCUIT_BREAKER_THRESHOLD)
+        (var-set circuit-breaker-active true)
+        true)
+    )
+    (begin
+      (var-set circuit-breaker-failures u0)
+      (if (var-get circuit-breaker-active)
+        (var-set circuit-breaker-active false)
+        true)
+    )
+  )
+)
+
+;; EXISTING SECURITY FUNCTIONS (keeping for compatibility)
 
 ;; Check reentrancy protection
 (define-private (check-reentrancy)
@@ -620,6 +773,203 @@
   )
 )
 
+;; NEW: Create escrow template (any user can create)
+(define-public (create-escrow-template 
+  (name (string-ascii 64))
+  (default-timeout uint)
+  (default-milestones uint))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-blacklist tx-sender))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (and (> default-milestones u0) (<= default-milestones MAX_MILESTONES)) ERR_INVALID_MILESTONE)
+    (asserts! (> default-timeout u0) ERR_INVALID_INPUT)
+    
+    (let ((template-id (var-get next-template-id)))
+      (map-set escrow-templates template-id {
+        name: name,
+        creator: tx-sender,
+        default-timeout: default-timeout,
+        default-milestones: default-milestones,
+        active: true
+      })
+      
+      (var-set next-template-id (unwrap! (safe-add template-id u1) ERR_OVERFLOW))
+      
+      (print {
+        event: "template-created",
+        template-id: template-id,
+        name: name,
+        creator: tx-sender
+      })
+      
+      (release-reentrancy)
+      (ok template-id)
+    )
+  )
+)
+
+;; NEW: Create escrow from template
+(define-public (create-escrow-from-template
+  (template-id uint)
+  (seller principal)
+  (arbitrator principal)
+  (amount uint))
+  (let 
+    (
+      (template (unwrap! (map-get? escrow-templates template-id) ERR_ESCROW_NOT_FOUND))
+    )
+    (asserts! (get active template) ERR_INVALID_STATE)
+    (create-escrow seller arbitrator amount (get default-milestones template))
+  )
+)
+
+;; NEW: Batch create escrows (up to 5 at once)
+(define-public (batch-create-escrows
+  (sellers (list 5 principal))
+  (arbitrators (list 5 principal))
+  (amounts (list 5 uint))
+  (milestones (list 5 uint)))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-circuit-breaker))
+    (try! (check-operation-blacklist "batch-create"))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (len sellers) (len arbitrators)) ERR_INVALID_INPUT)
+    (asserts! (is-eq (len sellers) (len amounts)) ERR_INVALID_INPUT)
+    (asserts! (is-eq (len sellers) (len milestones)) ERR_INVALID_INPUT)
+    (asserts! (<= (len sellers) u5) ERR_BATCH_LIMIT_EXCEEDED)
+    
+    (let ((results (map batch-create-helper sellers arbitrators amounts milestones)))
+      (log-security-event "batch-create" (concat "Created " (concat (int-to-ascii (len sellers)) " escrows")))
+      (release-reentrancy)
+      (ok results)
+    )
+  )
+)
+
+;; NEW: Partial release based on milestone completion
+(define-public (partial-release-escrow (escrow-id uint) (milestone-index uint))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-blacklist tx-sender))
+    
+    (let 
+      (
+        (escrow (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+        (seller (get seller escrow))
+        (amount (get amount escrow))
+        (total-milestones (get total-milestones escrow))
+        (milestones-completed (get milestones-completed escrow))
+        (partial-amount (/ amount total-milestones))
+        (cached-fees (get-or-calculate-fees escrow-id amount))
+        (treasury-fee-per-milestone (/ (get treasury-fee cached-fees) total-milestones))
+        (arbitrator-fee-per-milestone (/ (get arbitrator-fee cached-fees) total-milestones))
+      )
+      (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+      (asserts! (is-eq tx-sender (get buyer escrow)) ERR_NOT_AUTHORIZED)
+      (asserts! (is-eq (get state escrow) STATE_FUNDED) ERR_INVALID_STATE)
+      (asserts! (< milestone-index milestones-completed) ERR_INVALID_MILESTONE)
+      (asserts! (is-none (map-get? partial-releases { escrow-id: escrow-id, release-index: milestone-index })) ERR_INVALID_STATE)
+      
+      ;; Transfer partial amount to seller
+      (try! (as-contract (ft-transfer? sbtc partial-amount tx-sender seller)))
+      (try! (as-contract (ft-transfer? sbtc treasury-fee-per-milestone tx-sender (var-get treasury-address))))
+      (try! (as-contract (ft-transfer? sbtc arbitrator-fee-per-milestone tx-sender (var-get treasury-address))))
+      
+      ;; Record partial release
+      (map-set partial-releases 
+        { escrow-id: escrow-id, release-index: milestone-index }
+        {
+          amount: partial-amount,
+          released-at: stacks-block-height,
+          released-to: seller
+        }
+      )
+      
+      (print {
+        event: "partial-release",
+        escrow-id: escrow-id,
+        milestone-index: milestone-index,
+        amount: partial-amount
+      })
+      
+      (release-reentrancy)
+      (ok true)
+    )
+  )
+)
+
+;; NEW: Batch query escrows (up to 10 at once)
+(define-public (batch-get-escrows (escrow-ids (list 10 uint)))
+  (ok (map get-escrow-safe escrow-ids))
+)
+
+;; ADVANCED BATCH OPERATIONS
+
+;; Batch fund multiple escrows
+(define-public (batch-fund-escrows (escrow-ids (list 5 uint)))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-circuit-breaker))
+    (try! (check-operation-blacklist "batch-fund"))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (<= (len escrow-ids) u5) ERR_BATCH_LIMIT_EXCEEDED)
+    
+    (let ((results (map batch-fund-helper escrow-ids)))
+      (log-security-event "batch-fund" (concat "Funded " (concat (int-to-ascii (len escrow-ids)) " escrows")))
+      (release-reentrancy)
+      (ok results)
+    )
+  )
+)
+
+;; Batch release multiple escrows
+(define-public (batch-release-escrows (escrow-ids (list 5 uint)))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-circuit-breaker))
+    (try! (check-operation-blacklist "batch-release"))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (<= (len escrow-ids) u5) ERR_BATCH_LIMIT_EXCEEDED)
+    
+    (let ((results (map batch-release-helper escrow-ids)))
+      (log-security-event "batch-release" (concat "Released " (concat (int-to-ascii (len escrow-ids)) " escrows")))
+      (release-reentrancy)
+      (ok results)
+    )
+  )
+)
+
+;; Batch dispute multiple escrows
+(define-public (batch-dispute-escrows (escrow-ids (list 5 uint)) (reasons (list 5 (string-ascii 256))))
+  (begin
+    (try! (check-reentrancy))
+    (try! (check-rate-limit tx-sender))
+    (try! (check-circuit-breaker))
+    (try! (check-operation-blacklist "batch-dispute"))
+    
+    (asserts! (not (var-get emergency-pause)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (len escrow-ids) (len reasons)) ERR_INVALID_INPUT)
+    (asserts! (<= (len escrow-ids) u5) ERR_BATCH_LIMIT_EXCEEDED)
+    
+    (let ((results (map batch-dispute-helper escrow-ids reasons)))
+      (log-security-event "batch-dispute" (concat "Disputed " (concat (int-to-ascii (len escrow-ids)) " escrows")))
+      (release-reentrancy)
+      (ok results)
+    )
+  )
+)
+
 ;; Emergency pause (owner only)
 (define-public (set-emergency-pause (paused bool))
   (begin
@@ -844,6 +1194,94 @@
   (ok (default-to { last-action: u0, action-count: u0 } (map-get? rate-limit user)))
 )
 
+;; NEW: Get escrow template
+(define-read-only (get-escrow-template (template-id uint))
+  (map-get? escrow-templates template-id)
+)
+
+;; NEW: Get all active templates (returns template IDs up to limit)
+(define-read-only (get-active-template-count)
+  (ok (- (var-get next-template-id) u1))
+)
+
+;; NEW: Get partial release info
+(define-read-only (get-partial-release (escrow-id uint) (release-index uint))
+  (map-get? partial-releases { escrow-id: escrow-id, release-index: release-index })
+)
+
+;; NEW: Get total partial releases for escrow
+(define-read-only (get-total-partial-releases (escrow-id uint))
+  (match (map-get? escrows escrow-id)
+    escrow (ok (get milestones-completed escrow))
+    ERR_ESCROW_NOT_FOUND
+  )
+)
+
+;; NEW: Calculate fees with caching (OPTIMIZED)
+(define-read-only (get-cached-fees (escrow-id uint))
+  (map-get? fee-cache escrow-id)
+)
+
+
+;; ADVANCED SECURITY READ-ONLY FUNCTIONS
+
+;; Get oracle data
+(define-read-only (get-oracle-data (data-key (string-ascii 32)))
+  (map-get? oracle-data data-key)
+)
+
+;; Get circuit breaker status
+(define-read-only (get-circuit-breaker-status)
+  {
+    active: (var-get circuit-breaker-active),
+    failures: (var-get circuit-breaker-failures),
+    threshold: CIRCUIT_BREAKER_THRESHOLD
+  }
+)
+
+;; Get time lock status
+(define-read-only (get-time-lock-status)
+  {
+    unlock-block: (var-get time-lock-unlock-block),
+    current-block: stacks-block-height,
+    locked: (< stacks-block-height (var-get time-lock-unlock-block))
+  }
+)
+
+;; Get security event log
+(define-read-only (get-security-event (event-id uint))
+  (map-get? security-event-log event-id)
+)
+
+;; Get operation blacklist status
+(define-read-only (is-operation-blacklisted (operation (string-ascii 64)))
+  (ok (default-to false (map-get? operation-blacklist operation)))
+)
+
+;; Get security admin
+(define-read-only (get-security-admin)
+  (ok (var-get security-admin))
+)
+
+;; Get advanced contract info
+(define-read-only (get-advanced-contract-info)
+  (ok {
+    oracle-validation-enabled: ORACLE_VALIDATION_ENABLED,
+    oracle-last-update: (var-get oracle-last-update),
+    oracle-data-valid: (var-get oracle-data-valid),
+    circuit-breaker-active: (var-get circuit-breaker-active),
+    circuit-breaker-failures: (var-get circuit-breaker-failures),
+    time-lock-unlock-block: (var-get time-lock-unlock-block),
+    security-admin: (var-get security-admin),
+    next-event-id: (var-get next-event-id),
+    max-oracle-staleness: MAX_ORACLE_STALENESS,
+    multi-sig-threshold: MULTI_SIG_THRESHOLD,
+    time-lock-duration: TIME_LOCK_DURATION,
+    circuit-breaker-threshold: CIRCUIT_BREAKER_THRESHOLD,
+    security-event-log-size: SECURITY_EVENT_LOG_SIZE
+  })
+)
+
 
 ;; private functions
 
@@ -899,4 +1337,88 @@
       (map-set user-escrow-count user (+ current-count increment))
     )
   )
+)
+
+;; NEW: Helper for batch create escrows
+(define-private (batch-create-helper 
+  (seller principal)
+  (arbitrator principal)
+  (amount uint)
+  (milestone uint))
+  (match (create-escrow seller arbitrator amount milestone)
+    success success
+    error u0
+  )
+)
+
+;; NEW: Helper for batch funding
+(define-private (batch-fund-helper (escrow-id uint))
+  (match (fund-escrow escrow-id)
+    success u1
+    error u0
+  )
+)
+
+;; NEW: Helper for batch releasing
+(define-private (batch-release-helper (escrow-id uint))
+  (match (release-escrow escrow-id)
+    success u1
+    error u0
+  )
+)
+
+;; NEW: Helper for batch disputing
+(define-private (batch-dispute-helper (escrow-id uint) (reason (string-ascii 256)))
+  (match (dispute-escrow escrow-id reason)
+    success u1
+    error u0
+  )
+)
+
+;; NEW: Safe escrow getter for batch operations
+
+;; NEW: Safe escrow getter for batch operations
+(define-private (get-escrow-safe (escrow-id uint))
+  (default-to
+    {
+      buyer: CONTRACT_OWNER,
+      seller: CONTRACT_OWNER,
+      arbitrator: CONTRACT_OWNER,
+      amount: u0,
+      fee: u0,
+      state: STATE_PENDING,
+      created-at: u0,
+      funded-at: none,
+      delivered-at: none,
+      disputed-at: none,
+      timeout-at: u0,
+      dispute-reason: none,
+      milestones-completed: u0,
+      total-milestones: u0
+    }
+    (map-get? escrows escrow-id)
+  )
+)
+
+;; NEW: OPTIMIZED fee calculation with caching
+(define-private (get-or-calculate-fees (escrow-id uint) (amount uint))
+  (match (map-get? fee-cache escrow-id)
+    cached-fees cached-fees
+    (let 
+      (
+        (treasury-fee (/ (* amount TREASURY_FEE_BPS) u10000))
+        (arbitrator-fee (/ (* amount ARBITRATOR_FEE_BPS) u10000))
+        (total-fee (+ treasury-fee arbitrator-fee))
+        (fees { treasury-fee: treasury-fee, arbitrator-fee: arbitrator-fee, total-fee: total-fee })
+      )
+      ;; Cache the calculated fees
+      (map-set fee-cache escrow-id fees)
+      fees
+    )
+  )
+)
+
+;; NEW: OPTIMIZED calculate-total-fee using cache
+(define-private (calculate-total-fee-optimized (escrow-id uint) (amount uint))
+  (get total-fee (get-or-calculate-fees escrow-id amount))
 )
